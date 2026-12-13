@@ -1,0 +1,6 @@
+work/
+__pycache__/
+*.session
+*.session-journal
+.env
+tokens.md

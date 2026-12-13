@@ -1,0 +1,93 @@
+name: telegram-agent
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # backup start; each run also starts the next one
+  workflow_dispatch:
+    inputs:
+      test_agent:
+        description: "Send /test_agent first (0-mark practice task)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Solve but do not send replies (results go to your Saved Messages)"
+        type: boolean
+        default: false
+      run_minutes:
+        description: "Minutes to stay connected (short value = one-off test, no chaining)"
+        default: "330"
+
+permissions:
+  contents: write
+  actions: write   # lets each run start the next one (GitHub cron is unreliable on new repos)
+
+# One run at a time: the same Telegram session must never be used from two places at once.
+concurrency:
+  group: telegram-agent
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # Kill switch: set the repository variable AGENT_ENABLED to "false" to stop everything.
+    if: vars.AGENT_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      RUN_MINUTES: ${{ github.event.inputs.run_minutes || '330' }}
+    steps:
+      - name: Note start time and check secrets
+        env:
+          HAS_SECRETS: ${{ secrets.TG_SESSION != '' && secrets.TG_API_ID != '' && secrets.TG_API_HASH != '' && secrets.AIPIPE_TOKEN != '' }}
+        run: |
+          echo "JOB_START=$(date -u +%s)" >> "$GITHUB_ENV"
+          if [ "$HAS_SECRETS" != "true" ]; then
+            echo "::warning::Secrets missing (need TG_API_ID, TG_API_HASH, TG_SESSION, AIPIPE_TOKEN). Not running, not chaining."
+            echo "READY=false" >> "$GITHUB_ENV"
+          else
+            echo "READY=true" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v4
+        if: env.READY == 'true'
+
+      - uses: actions/setup-python@v5
+        if: env.READY == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install
+        if: env.READY == 'true'
+        run: |
+          pip install --quiet -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Listen to the bot and answer tasks
+        if: env.READY == 'true'
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          AGENT_MODELS: ${{ vars.AGENT_MODELS }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          TEST_AGENT: ${{ github.event.inputs.test_agent || 'false' }}
+          COMMIT_STATE: "true"
+        run: |
+          [ -z "$AGENT_MODELS" ] && unset AGENT_MODELS
+          git config user.name "telegram-agent-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python bot_agent.py
+
+      - name: Start the next run
+        if: always() && env.READY == 'true' && env.RUN_MINUTES == '330'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f work/stop ]; then echo "Not chaining: $(cat work/stop)"; exit 0; fi
+          # If this run ended early (crash), wait so runs start at most every 15 minutes.
+          elapsed=$(( $(date -u +%s) - JOB_START ))
+          if [ "$elapsed" -lt 900 ]; then sleep $(( 900 - elapsed )); fi
+          gh workflow run telegram-agent.yml --ref main -f run_minutes=330
+          echo "Started the next run"
