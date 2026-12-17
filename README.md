@@ -15,6 +15,14 @@ It runs on GitHub Actions, so no computer needs to stay on.
   stopped 60 seconds before the deadline. It writes `SKIP` for guesses, votes and anything it can't do correctly.
 - It replies to the task message itself. Then it sends a private summary to the owner's **Saved Messages**:
   the task, the reply, and the bot's response or the agent's log if it failed.
+- **Relay tasks** ("Your fragment N: …", submit all fragments in order) skip the LLM. The agent posts
+  `<task-id> fragment N: <value>` (and `/open@tdsiitmbot <task-id>`) in your P2 group. It then reads teammates'
+  fragments from the group, accepting forms like "fragment 1: X", "1: X" or a full "X-Y-Z", and submits once
+  all of them are known. It never guesses between conflicting values, and warns you 20 minutes before the deadline.
+  The P2 group is found automatically (a small group that includes the course bot). If that fails, set the
+  repository variable `TG_GROUP` to the group's name.
+- **Alerts:** with the optional secret `TG_NOTIFY_BOT_TOKEN` (a bot you make with @BotFather), alerts come from
+  that bot, so your phone notifies you. Without it they go to Saved Messages, which doesn't.
 - Public Actions logs show only task IDs and status. `state.json` records which tasks were handled.
 
 ## Safety
@@ -38,5 +46,5 @@ Optional repository variable `AGENT_MODELS`, e.g. `openai:gpt-4.1,gemini:gemini-
 ## Local practice (no Telegram)
 ```
 AIPIPE_TOKEN=... python bot_agent.py --solve task.txt   # prints the reply, sends nothing
-python test_parse.py                                      # deadline / task-ID parsing checks
+python test_parse.py && python test_relay.py              # parsing and relay checks
 ```

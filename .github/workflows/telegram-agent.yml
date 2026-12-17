@@ -70,6 +70,8 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          TG_NOTIFY_BOT_TOKEN: ${{ secrets.TG_NOTIFY_BOT_TOKEN }}
+          TG_GROUP: ${{ vars.TG_GROUP }}
           AGENT_MODELS: ${{ vars.AGENT_MODELS }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           TEST_AGENT: ${{ github.event.inputs.test_agent || 'false' }}

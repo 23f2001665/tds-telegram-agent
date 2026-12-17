@@ -8,7 +8,14 @@ For every open task (a task ID and a deadline that has not passed, not already a
 it runs agent.py with a time limit that ends before the deadline, replies to that exact task message,
 and sends a private summary to the student's Saved Messages. Public logs show only task IDs and status.
 
-Secrets (env): TG_API_ID, TG_API_HASH, TG_SESSION, AIPIPE_TOKEN.
+Relay tasks ("Your fragment N: ...", submit all fragments) are handled without the LLM: the agent posts
+its fragment in the student's P2 group, reads the teammates' fragments there and submits them in order.
+
+Alerts go through a notifier bot (TG_NOTIFY_BOT_TOKEN) so the phone actually rings; without it they go
+to Saved Messages, which Telegram does not notify about.
+
+Secrets (env): TG_API_ID, TG_API_HASH, TG_SESSION, AIPIPE_TOKEN; optional TG_NOTIFY_BOT_TOKEN.
+Optional repo variable TG_GROUP: the P2 group's title (or part of it) or numeric ID, if auto-detection fails.
 
 Local practice without Telegram:  python bot_agent.py --solve task.txt   (needs AIPIPE_TOKEN)
 """
@@ -21,6 +28,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+
+from relay import answer_text, collect, relay_info, share_text
 
 BOT = os.environ.get("TG_BOT", "tdsiitmbot")
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +50,9 @@ DRY_RUN = os.environ.get("DRY_RUN", "") == "true"
 VERBOSE = os.environ.get("VERBOSE_LOGS", "") == "true"   # print the agent's log in the (public) Actions log
 NOTIFY = os.environ.get("NOTIFY", "true") != "false"     # private summary to Saved Messages
 COMMIT_STATE = os.environ.get("COMMIT_STATE", "") == "true"
+NOTIFY_BOT_TOKEN = os.environ.get("TG_NOTIFY_BOT_TOKEN", "").strip()
+GROUP_HINT = os.environ.get("TG_GROUP", "").strip()
+RELAY_POLL_SECONDS = 30
 
 TASK_MARKERS = re.compile(r"Reply to this message to submit|/answer\s+\S+|Send /test_agent|Deadline:", re.I)
 SUBMIT_ID = re.compile(r"submit to ([\w.-]+)", re.I)
@@ -204,21 +216,98 @@ async def button_links(client, bot, msg):
 
 
 class Runner:
-    def __init__(self, client, bot):
+    def __init__(self, client, bot, bot_id=None, me_id=None):
         self.client, self.bot = client, bot
+        self.bot_id, self.me_id = bot_id, me_id
         self.state = load_state()
         self.busy = set()
         self.jobs = set()
         self.sem = asyncio.Semaphore(MAX_PARALLEL)
         self.scan_lock = asyncio.Lock()
         self.accepting = True
+        self.group = None          # the P2 group entity, False if it could not be found
+        self.run_end = time.time() + RUN_MINUTES * 60
 
     async def notify(self, text):
-        if NOTIFY:
+        """Alert the student: via the notifier bot if configured (the phone rings), else Saved Messages."""
+        if not NOTIFY:
+            return
+        text = text[:4000]
+        if NOTIFY_BOT_TOKEN and self.me_id:
+            import requests
             try:
-                await self.client.send_message("me", text[:4000], parse_mode=None, link_preview=False)
+                r = await asyncio.to_thread(requests.post, f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/sendMessage",
+                                            json={"chat_id": self.me_id, "text": text, "disable_web_page_preview": True},
+                                            timeout=20)
+                if r.status_code == 200:
+                    return
+                log(f"notifier bot failed: HTTP {r.status_code}; using Saved Messages")
             except Exception as e:
-                log("notify failed:", type(e).__name__)
+                log("notifier bot failed:", type(e).__name__)
+        try:
+            await self.client.send_message("me", text, parse_mode=None, link_preview=False)
+        except Exception as e:
+            log("notify failed:", type(e).__name__)
+
+    async def start_notifier(self):
+        """A bot can only message someone who has started it, so press /start once from this account."""
+        if not NOTIFY_BOT_TOKEN:
+            return
+        import requests
+        try:
+            r = await asyncio.to_thread(requests.get, f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/getMe", timeout=20)
+            name = r.json()["result"]["username"]
+        except Exception as e:
+            log("notifier bot token does not work:", type(e).__name__)
+            return
+        if self.state.get("notifier") != name:
+            await self.client.send_message(name, "/start")
+            self.state["notifier"] = name
+            save_state(self.state)
+            await asyncio.sleep(2)
+            await self.notify("🔔 Alerts from your TDS agent will arrive here.")
+            log("notifier bot started")
+
+    async def find_group(self):
+        """The P2 group: a small group that contains the course bot (or the one TG_GROUP names)."""
+        if self.group is not None:
+            return self.group or None
+        found = []
+        async for d in self.client.iter_dialogs(limit=400):
+            if not d.is_group:
+                continue
+            if GROUP_HINT:
+                ids = {str(d.id), str(getattr(d.entity, "id", ""))}
+                if GROUP_HINT in ids or GROUP_HINT.lower() in (d.name or "").lower():
+                    found.append(d)
+                continue
+            count = getattr(d.entity, "participants_count", None)
+            if count and count > 30:
+                continue
+            try:
+                members = await self.client.get_participants(d.entity, limit=60)
+            except Exception:
+                continue
+            if any(p.id == self.bot_id for p in members):
+                found.append(d)
+        if len(found) > 1:
+            p2 = [d for d in found if re.search(r"\bp\s*2\b|project\s*2", d.name or "", re.I)]
+            found = p2 if len(p2) == 1 else found
+        names = [d.name for d in found]
+        self.group = found[0].entity if len(found) == 1 else False
+        result = f"found:{names[0]}" if self.group else f"none:{'|'.join(names)}"
+        log("P2 group:", "found" if self.group else f"not found ({len(found)} candidates)")
+        if self.state.get("group") != result:
+            self.state["group"] = result
+            save_state(self.state)
+            if self.group:
+                await self.notify(f"👥 Relay tasks will use the group \"{names[0]}\". If that's wrong, set the "
+                                  f"repository variable TG_GROUP to the right group's name.")
+            else:
+                await self.notify("⚠️ I couldn't tell which group is your P2 group "
+                                  + (f"(candidates: {', '.join(names)}). " if names else "(no small group with the course bot). ")
+                                  + "Set the repository variable TG_GROUP to its name so relay tasks can be automated.")
+        return self.group or None
 
     async def scan(self, why):
         async with self.scan_lock:
@@ -266,9 +355,75 @@ class Runner:
             log(f"task {key}: already answered by you, skipping")
             return
         self.busy.add(key)
-        job = asyncio.create_task(self.solve(m, key, dl))
+        info = relay_info(text)
+        job = asyncio.create_task(self.relay(m, key, dl, info) if info else self.solve(m, key, dl))
         self.jobs.add(job)
         job.add_done_callback(self.jobs.discard)
+
+    async def relay(self, m, key, dl, info):
+        """Share our fragment in the P2 group, wait for the others, submit all of them in order."""
+        try:
+            rec = self.state["answered"].setdefault(key, {})
+            group = await self.find_group()
+            if not group:
+                rec["skipped"] = True
+                save_state(self.state)
+                await self.notify(f"🔗 Relay task {key} (deadline {dl:%d %b %H:%M} IST), but I don't know your P2 group, "
+                                  f"so do it yourself. Share in the group:\n{share_text(key, info)}\n\nTask:\n{(m.message or '')[:2500]}")
+                return
+            if not rec.get("posted"):
+                log(f"relay {key}: fragment {info['number']} of {info['total']}, deadline {dl:%d %b %H:%M} IST")
+                if DRY_RUN:
+                    await self.notify(f"🧪 DRY RUN relay {key}: would post in the group:\n{share_text(key, info)}")
+                else:
+                    await self.client.send_message(group, f"/open@{BOT} {key}", parse_mode=None)
+                    await asyncio.sleep(2)
+                    await self.client.send_message(group, share_text(key, info), parse_mode=None)
+                    await self.notify(f"🔗 Relay {key}: posted my fragment {info['number']} in the P2 group. "
+                                      f"Waiting for the other {info['total'] - 1} (deadline {dl:%d %b %H:%M} IST).")
+                rec["posted"] = True
+                rec["at"] = datetime.now(IST).isoformat(timespec="seconds")
+                save_state(self.state)
+            since = m.date - timedelta(minutes=30)
+            stop_at = min(dl.timestamp() - SAFETY_SECONDS, self.run_end)
+            warned = False
+            while time.time() < stop_at:
+                texts = [x.message async for x in self.client.iter_messages(group, limit=200)
+                         if x.message and x.date >= since]
+                frags, conflicts = collect(texts, info)
+                answer = None if conflicts else answer_text(info, frags)
+                if answer:
+                    if DRY_RUN:
+                        await self.notify(f"🧪 DRY RUN relay {key}: would submit\n{answer}")
+                        return
+                    sent = await self.client.send_message(self.bot, answer, reply_to=m.id, parse_mode=None)
+                    rec["sent"] = True
+                    save_state(self.state)
+                    log(f"relay {key}: submitted all {info['total']} fragments")
+                    await asyncio.sleep(8)
+                    resp = [x async for x in self.client.iter_messages(self.bot, limit=5, min_id=sent.id) if not x.out]
+                    said = (resp[-1].message or "")[:800] if resp else "(no response yet)"
+                    await self.notify(f"✅ Relay {key}: submitted\n{answer}\n\nBot said:\n{said}")
+                    return
+                left = dl.timestamp() - time.time()
+                if not warned and left < 20 * 60:
+                    warned = True
+                    missing = [n for n in range(1, info["total"] + 1) if n not in frags or n in conflicts]
+                    await self.notify(f"⏳ Relay {key}: {left / 60:.0f} min left, still missing fragment(s) "
+                                      f"{', '.join(map(str, missing))}" + (" (teammates posted conflicting values)" if conflicts else "")
+                                      + ". Nudge your group!")
+                await asyncio.sleep(RELAY_POLL_SECONDS)
+            if time.time() >= dl.timestamp() - SAFETY_SECONDS:
+                rec["skipped"] = True
+                save_state(self.state)
+                log(f"relay {key}: deadline reached without all fragments")
+                await self.notify(f"⌛ Relay {key}: the deadline arrived before all fragments were shared; nothing submitted.")
+            # otherwise this run is ending: the next run picks the relay up again (rec["posted"] is kept)
+        except Exception as e:
+            log(f"relay {key}: error {type(e).__name__}")
+            await self.notify(f"❌ Relay {key}: error {type(e).__name__}: {str(e)[:500]}")
+        finally:
+            self.busy.discard(key)
 
     async def solve(self, m, key, dl):
         try:
@@ -331,7 +486,13 @@ async def main_telegram():
         sys.exit("Telegram session is not authorised - run login.py again and update TG_SESSION")
     bot = await client.get_input_entity(BOT)
     bot_id = (await client.get_entity(bot)).id
-    runner = Runner(client, bot)
+    me = await client.get_me()
+    runner = Runner(client, bot, bot_id, me.id)
+    await runner.start_notifier()
+    try:
+        await runner.find_group()
+    except Exception as e:
+        log("group lookup failed:", type(e).__name__)
 
     @client.on(events.NewMessage(chats=bot_id, incoming=True))
     async def on_message(event):
@@ -346,7 +507,7 @@ async def main_telegram():
     await runner.scan("startup")
     log(f"listening for {RUN_MINUTES:.0f} minutes" + (" (dry run)" if DRY_RUN else ""))
 
-    end = time.time() + RUN_MINUTES * 60
+    end = runner.run_end
     while time.time() < end:
         await asyncio.sleep(min(RESCAN_SECONDS, max(1, end - time.time())))
         if not client.is_connected():
