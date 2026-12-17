@@ -44,4 +44,14 @@ check(effective_deadline(odd, now - timedelta(minutes=2), now), (now - timedelta
       "unreadable deadline on a fresh task -> 15 min window")
 check(effective_deadline(odd, now - timedelta(hours=2), now), None, "unreadable deadline on an old task -> ignored")
 check(is_task("Your score: 3/5"), False, "result is not a task")
+RELAY = """Each of the three members must open this question in a private chat with me, share their own numbered fragment with their P2 group, then each submit all three fragments in numerical order here. Format: 1st-2nd-3rd. All three must answer correctly in the same trio before the deadline. You can earn at most 1 mark in total for Agent Relay. Deadline: 17 Dec, 06:00 am IST.
+
+Your fragment 2: 6FB8D71258E6
+Share it with your group, not your sign-in details.
+
+In your P2 group: /open@tdsiitmbot relay-d7d8c9650f
+/answer@tdsiitmbot relay-d7d8c9650f FRAGMENTS"""
+check(is_task(RELAY), True, "relay is a task")
+check(task_key(RELAY, 9), "relay-d7d8c9650f", "relay key from /answer@tdsiitmbot")
+check(parse_deadline(RELAY, sent), datetime(2026, 12, 17, 6, 0, tzinfo=IST), "relay deadline")
 print("all parsing checks passed")

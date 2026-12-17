@@ -44,7 +44,7 @@ COMMIT_STATE = os.environ.get("COMMIT_STATE", "") == "true"
 
 TASK_MARKERS = re.compile(r"Reply to this message to submit|/answer\s+\S+|Send /test_agent|Deadline:", re.I)
 SUBMIT_ID = re.compile(r"submit to ([\w.-]+)", re.I)
-ANSWER_ID = re.compile(r"/answer\s+([\w.-]+)", re.I)
+ANSWER_ID = re.compile(r"/answer(?:@\w+)?\s+([\w.-]+)", re.I)   # also "/answer@tdsiitmbot <id>"
 DEADLINE = re.compile(r"Deadline:\s*(\d{1,2})\s+([A-Za-z]{3})[A-Za-z]*\.?,?\s*(?:(\d{4}),?\s*)?"
                       r"(?:at\s+)?(\d{1,2})[:.](\d{2})\s*([ap]\.?m\.?)?\s*IST", re.I)
 WITHIN = re.compile(r"within\s+(\d+)\s*(?:minutes|mins?)\b", re.I)
@@ -240,14 +240,25 @@ class Runner:
         rec = self.state["answered"].get(key) or {}
         if rec.get("sent") or rec.get("skipped") or rec.get("tries", 0) >= MAX_TRIES:
             return
-        if key.startswith("msg") and "Send /test_agent" not in text:
-            return  # no task ID: a reminder, result or listing
         now = datetime.now(timezone.utc)
+        if key.startswith("msg") and "Send /test_agent" not in text:
+            # No task ID found. Results and reminders land here, but so would a task in a format we
+            # don't know yet: if it carries a deadline that is still open, tell the student once.
+            dl = parse_deadline(text, m.date)
+            if dl and dl > now and not rec.get("notified"):
+                self.state["answered"][key] = {"notified": True, "at": datetime.now(IST).isoformat(timespec="seconds")}
+                save_state(self.state)
+                log(f"message {m.id}: has an open deadline but no task ID I can read; told the student")
+                asyncio.create_task(self.notify(
+                    f"❓ The bot sent a message with a deadline ({dl:%d %b %H:%M} IST) that I could not recognise "
+                    f"as a task, so I did NOT answer it. Please check it yourself:\n\n{text[:3000]}"))
+            return
         dl = effective_deadline(text, m.date, now)
         if dl is None or dl.timestamp() - time.time() < SAFETY_SECONDS + 45:
             return
         # Never override the student: skip if anything was already sent for this task.
-        if any(x.id > m.id and (getattr(x, "reply_to_msg_id", None) == m.id or f"/answer {key}" in (x.message or ""))
+        answered = re.compile(rf"/answer(?:@\w+)?\s+{re.escape(key)}\b", re.I)
+        if any(x.id > m.id and (getattr(x, "reply_to_msg_id", None) == m.id or answered.search(x.message or ""))
                for x in mine):
             self.state["answered"][key] = {"skipped": True, "why": "answered by the student",
                                            "at": datetime.now(IST).isoformat(timespec="seconds")}

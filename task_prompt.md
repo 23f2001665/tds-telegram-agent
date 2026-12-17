@@ -32,7 +32,10 @@ There is a hard deadline (given at the end), so work directly and verify before 
 Write exactly `SKIP: <reason>` to the reply file instead of an answer when:
 - the task asks for the student's own guess, estimate, opinion, vote or prediction (these are the human's call);
 - the task is a result, reminder, score or listing rather than something to do;
-- you cannot complete the task correctly. A wrong answer is worse than none.
+- the task needs anything outside this private chat with the bot: posting in or reading a group chat,
+  coordinating with other students (for example collecting their fragments), or acting as a human;
+- you cannot complete the task correctly. A wrong answer is worse than none. Never send a partial answer
+  (for example only your own fragment when several are required).
 
 ## Output
 Write the exact text to send back to the bot into `{REPLY_FILE}` (no commentary), following the reply
